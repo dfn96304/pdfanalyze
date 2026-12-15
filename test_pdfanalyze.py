@@ -1,9 +1,13 @@
 import io
 import unittest
+import subprocess
+import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 from PIL import Image
+import pymupdf
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (ArrayObject, BooleanObject, DecodedStreamObject,
@@ -33,6 +37,37 @@ class AnalysisTests(unittest.TestCase):
         temp = TemporaryDirectory()
         self.addCleanup(temp.cleanup)
         self.folder = Path(temp.name) / "my images"
+
+    def test_combined_exports(self):
+        source = self.folder.parent / "mixed.pdf"
+        with pymupdf.open() as doc:
+            page = doc.new_page(width=200, height=300)
+            page.insert_text((10, 30), "Bold <A> & B", fontname="hebi", fontsize=14,
+                             color=(1, 0, 0))
+            page.draw_rect((10, 50, 80, 90), color=(0, 0, 1))
+            buf = io.BytesIO()
+            Image.new("RGB", (4, 4), "red").save(buf, "PNG")
+            page.insert_image((10, 120, 50, 160), stream=buf.getvalue())
+            doc.new_page()
+            doc.save(str(source))
+        result = subprocess.run(
+            [sys.executable, str(Path(__file__).with_name("pdfanalyze.py")), str(source),
+             "--graphics-only", "-t", str(self.folder), "--extract-vectors", str(self.folder),
+             "-x", str(self.folder)], capture_output=True, text=True)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        html = (self.folder / "page-0001.html").read_text(encoding="utf-8")
+        self.assertIn("<em><strong>Bold &lt;A&gt; &amp; B</strong></em>", html)
+        self.assertIn("color:#ff0000", html)
+        self.assertIn("14.000pt", html)
+        self.assertEqual((self.folder / "page-0001.txt").read_text(), "Bold <A> & B\n")
+        svg = self.folder / "page-0001.svg"
+        tags = {node.tag.split("}")[-1] for node in ET.parse(svg).iter()}
+        self.assertIn("path", tags)
+        self.assertFalse(tags & {"text", "tspan", "image"})
+        self.assertNotIn("base64", svg.read_text())
+        self.assertTrue(list(self.folder.glob("image-*.png")))
+        for suffix in ("html", "svg", "txt"):
+            self.assertTrue((self.folder / f"page-0002.{suffix}").exists())
 
     def test_form_reuse_and_mask(self):
         writer = PdfWriter()

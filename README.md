@@ -8,9 +8,18 @@ python pdfanalyze.py document.pdf
 python pdfanalyze.py document.pdf --graphics-only -o graphics.txt
 python pdfanalyze.py document.pdf -o full.txt
 python pdfanalyze.py document.pdf --extract-images "my images"
+python pdfanalyze.py document.pdf --extract-text text --extract-vectors vectors
+python pdfanalyze.py document.pdf -t out/text -v out/svg -x out/images -o report.txt
 ```
 
 Omit `-o` for standard output. Report files use UTF-8 and must be new. Encrypted files may prompt for a password. Exit codes are 0 for completion, 1 for a partial report with warnings, and 2 for a fatal error. Reports can contain sensitive text and metadata.
+
+## Extracting formatted text and vector graphics
+
+Rerun `python -m pip install -r requirements.txt` when upgrading. Text and SVG export use PyMuPDF. All three extraction switches work independently or together. They create their folders and add numeric suffixes to avoid overwriting files. The report lists each output path. `--graphics-only` only changes the report, so explicit text extraction still works.
+
+- **`-t FOLDER` or `--extract-text FOLDER`** writes `page-0001.txt` and `page-0001.html` for each page, starting at 1. Both use UTF-8. Open the HTML in a browser or inspect its source for block and line boundaries, `<strong>`, `<em>`, `<sup>`, and spans with the PDF font name in `data-font`, size in points, color and opacity. The browser uses generic font families. Formatting is inferred from font flags. Text flows in extraction order, which can differ from reading order in tables and columns. No OCR is performed on scans or outlined lettering.
+- **`-v FOLDER` or `--extract-vectors FOLDER`** writes one page-sized `page-0001.svg` per page, including empty pages. The exporter removes SVG text and raster image elements while retaining paths, groups, transforms and clipping geometry. Lettering already converted to outlines remains. Complex transparency, masks, gradients and effects that depend on removed elements may look different. Each SVG keeps the page layout without guessing which paths form an individual figure.
 
 ## Extracting raster images
 

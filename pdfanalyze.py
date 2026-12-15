@@ -1,10 +1,13 @@
-"""Inspect PDF page content and compare graphic encodings without exporting images."""
+"""Inspect PDF pages, compare graphic encodings and optionally export text, images and SVGs."""
 import argparse
 import getpass
 import hashlib
 import math
 import sys
+import xml.etree.ElementTree as ET
 from collections import Counter, defaultdict
+from contextlib import ExitStack
+from html import escape
 from pathlib import Path
 
 from pypdf import PageObject, PdfReader
@@ -182,6 +185,79 @@ def image_file(obj, resources, inline):
     return Path(result.name).suffix, result.data
 
 
+def save_new(folder, stem, suffix, payload):
+    folder.mkdir(parents=True, exist_ok=True)
+    version = 1
+    while True:
+        name = stem if version == 1 else f"{stem}-{version}"
+        path = folder / (name + suffix)
+        try:
+            with path.open("xb") as file:
+                file.write(payload)
+            return path
+        except FileExistsError:
+            version += 1
+
+
+def formatted_span(span):
+    import pymupdf as pdf
+
+    flags = span["flags"]
+    text = escape(span["text"], quote=False)
+    for flag, tag in ((pdf.TEXT_FONT_BOLD, "strong"), (pdf.TEXT_FONT_ITALIC, "em"),
+                      (pdf.TEXT_FONT_SUPERSCRIPT, "sup")):
+        if flags & flag:
+            text = f"<{tag}>{text}</{tag}>"
+    # Keep PDF font names as data, never inject them into a CSS expression.
+    font = escape(span["font"], quote=True)
+    family = "monospace" if flags & pdf.TEXT_FONT_MONOSPACED else (
+        "serif" if flags & pdf.TEXT_FONT_SERIFED else "sans-serif")
+    style = (f"font-family:{family};font-size:{span['size']:.3f}pt;"
+             f"color:#{span['color']:06x};opacity:{span.get('alpha', 255)/255:.3f}")
+    return f'<span data-font="{font}" style="{style}">{text}</span>'
+
+
+def page_text(page):
+    import pymupdf as pdf
+
+    blocks = page.get_text("dict", flags=pdf.TEXTFLAGS_TEXT)["blocks"]
+    html = ['<!doctype html><meta charset="utf-8">',
+            f'<title>Page {page.number + 1}</title>',
+            '<style>body{margin:2rem}p{white-space:pre-wrap}sup{font-size:inherit}</style>']
+    plain = []
+    for block in blocks:
+        if block["type"] != 0:
+            continue
+        lines = []
+        for line in block["lines"]:
+            lines.append("".join(formatted_span(s) for s in line["spans"]))
+            plain.append("".join(s["text"] for s in line["spans"]))
+        html.append('<p dir="auto">' + "<br>".join(lines) + "</p>")
+    return "\n".join(html), "".join(line + "\n" for line in plain)
+
+
+def vector_svg(page):
+    # Ask MuPDF to keep glyphs as text so we can remove them without
+    # guessing which arbitrary paths represent lettering.
+    ns = "http://www.w3.org/2000/svg"
+    ET.register_namespace("", ns)
+    ET.register_namespace("xlink", "http://www.w3.org/1999/xlink")
+    root = ET.fromstring(page.get_svg_image(text_as_path=False))
+    removed = set()
+    for parent in root.iter():
+        for child in list(parent):
+            if child.tag in {f"{{{ns}}}text", f"{{{ns}}}image"}:
+                if "id" in child.attrib:
+                    removed.add("#" + child.attrib["id"])
+                parent.remove(child)
+    for parent in root.iter():
+        for child in list(parent):
+            href = child.get("{http://www.w3.org/1999/xlink}href", child.get("href"))
+            if href in removed:
+                parent.remove(child)
+    return ET.tostring(root, encoding="utf-8", xml_declaration=True)
+
+
 class Report:
     def __init__(self, reader, emit, graphics=False, extract=None):
         self.reader, self.emit, self.graphics = reader, emit, graphics
@@ -212,17 +288,7 @@ class Report:
             except Exception as exc:
                 self.warn(f"{tag} could not decode image ({exc}), saving encoded stream")
                 suffix, payload = ".bin", obj._data if inline is None else inline
-            path = self.extract / (stem + suffix)
-            version = 1
-            while True:
-                try:
-                    with path.open("xb") as file:
-                        file.write(payload)
-                    break
-                except FileExistsError:
-                    version += 1
-                    path = self.extract / f"{stem}-{version}{suffix}"
-            self.saved[stem] = path
+            self.saved[stem] = save_new(self.extract, stem, suffix, payload)
         self.emit(f"      Extracted: {self.saved[stem]}")
 
     def walk(self, stream, resources, location, state, ancestors=()):
@@ -336,7 +402,25 @@ class Report:
                 self.warn(f"object {n} {g}: {exc}")
         self.emit(f"{total} image objects (inline data excluded)")
 
-    def run(self):
+    def export_page(self, doc, number, text_folder, vector_folder):
+        stem = f"page-{number:04d}"
+        if text_folder is not None:
+            try:
+                html, plain = page_text(doc[number - 1])
+                for suffix, content in ((".html", html), (".txt", plain)):
+                    path = save_new(text_folder, stem, suffix, content.encode("utf-8"))
+                    self.emit(f"  Extracted text: {path}")
+            except Exception as exc:
+                self.warn(f"page {number} text export: {exc}")
+        if vector_folder is not None:
+            try:
+                svg = vector_svg(doc[number - 1])
+                path = save_new(vector_folder, stem, ".svg", svg)
+                self.emit(f"  Extracted vectors: {path}")
+            except Exception as exc:
+                self.warn(f"page {number} SVG export: {exc}")
+
+    def run(self, doc=None, text_folder=None, vector_folder=None):
         r, emit = self.reader, self.emit
         if self.extract is not None:
             self.extract.mkdir(parents=True, exist_ok=True)
@@ -370,6 +454,8 @@ class Report:
             except Exception as exc:
                 self.warn(f"page {i}: {exc}")
             self.annotations(page, i)
+            if doc is not None:
+                self.export_page(doc, i, text_folder, vector_folder)
         self.inventory()
         emit("\n=== GRAPHICS COMPARISON ===")
         emit(f"{sum(map(len, self.groups.values()))} raster placements | "
@@ -396,21 +482,38 @@ def main():
     parser.add_argument("--graphics-only", action="store_true", help="omit text, fonts and metadata")
     parser.add_argument("-x", "--extract-images", type=Path, metavar="FOLDER",
                         help="save embedded raster images and masks to FOLDER")
+    parser.add_argument("-t", "--extract-text", type=Path, metavar="FOLDER",
+                        help="save formatted HTML and plain UTF-8 text per page")
+    parser.add_argument("-v", "--extract-vectors", type=Path, metavar="FOLDER",
+                        help="save a vector-only SVG per page")
     parser.add_argument("-o", "--output", type=Path, help="write a new UTF-8 report")
     args = parser.parse_args()
     try:
-        with args.pdf.open("rb") as source:
+        with ExitStack() as stack:
+            source = stack.enter_context(args.pdf.open("rb"))
             reader = PdfReader(source)
+            password = ""
             if reader.is_encrypted and not reader.decrypt(""):
-                if not reader.decrypt(getpass.getpass("PDF password: ")):
+                password = getpass.getpass("PDF password: ")
+                if not reader.decrypt(password):
                     parser.error("incorrect password")
+            doc = None
+            if args.extract_text or args.extract_vectors:
+                try:
+                    import pymupdf
+                except ImportError:
+                    parser.error("Install PyMuPDF with python -m pip install -r requirements.txt")
+                doc = stack.enter_context(pymupdf.open(str(args.pdf)))
+                if doc.needs_pass and not doc.authenticate(password):
+                    parser.error("could not unlock PDF for export")
+            output = sys.stdout
             if args.output:
-                with args.output.open("x", encoding="utf-8") as file:
-                    return Report(reader, lambda line: print(line, file=file), args.graphics_only,
-                                  args.extract_images).run()
-            if hasattr(sys.stdout, "reconfigure"):
+                output = stack.enter_context(args.output.open("x", encoding="utf-8"))
+            elif hasattr(sys.stdout, "reconfigure"):
                 sys.stdout.reconfigure(errors="backslashreplace")
-            return Report(reader, print, args.graphics_only, args.extract_images).run()
+            report = Report(reader, lambda line: print(line, file=output), args.graphics_only,
+                            args.extract_images)
+            return report.run(doc, args.extract_text, args.extract_vectors)
     except Exception as exc:
         parser.error(str(exc))
 
