@@ -1,0 +1,4 @@
+*.pdf
+output/
+__pycache__/
+.venv/
