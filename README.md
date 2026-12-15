@@ -7,9 +7,18 @@ python -m pip install -r requirements.txt
 python pdfanalyze.py document.pdf
 python pdfanalyze.py document.pdf --graphics-only -o graphics.txt
 python pdfanalyze.py document.pdf -o full.txt
+python pdfanalyze.py document.pdf --extract-images "my images"
 ```
 
 Omit `-o` for standard output. Report files use UTF-8 and must be new. Encrypted files may prompt for a password. Exit codes are 0 for completion, 1 for a partial report with warnings, and 2 for a fatal error. Reports can contain sensitive text and metadata.
+
+## Extracting raster images
+
+Use `-x FOLDER` or `--extract-images FOLDER` with either report mode. If upgrading, rerun `python -m pip install -r requirements.txt` to install Pillow. The folder is created automatically. Existing files are preserved by adding numeric suffixes.
+
+Each image object is saved once as `image-OBJECT-GENERATION.ext`, including separate masks and unused images. Repeated placements point to the same file in the report. Inline images are numbered in encounter order, for example `inline-00001.png`. A vector-only PDF writes zero images. Paths and whole pages are never rasterized.
+
+Ordinary JPEG streams are copied after removing any outer encoding. Other images are exported using pypdf and Pillow, so their file extensions can differ from their PDF encodings. For unsupported images the tool saves the encoded bytes as `.bin` and issues a warning. Use the report for the original filter chain.
 
 ## Comparing two graphics
 

@@ -1,5 +1,9 @@
 import io
 import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from PIL import Image
 
 from pypdf import PdfReader, PdfWriter
 from pypdf.generic import (ArrayObject, BooleanObject, DecodedStreamObject,
@@ -16,21 +20,26 @@ def stream(writer, data, **fields):
     return writer._add_object(obj)
 
 
-def analyze(writer):
+def analyze(writer, folder=None):
     buf = io.BytesIO()
     writer.write(buf)
     lines = []
-    code = Report(PdfReader(buf), lines.append).run()
+    code = Report(PdfReader(buf), lines.append, extract=folder).run()
     return code, "\n".join(lines)
 
 
 class AnalysisTests(unittest.TestCase):
+    def setUp(self):
+        temp = TemporaryDirectory()
+        self.addCleanup(temp.cleanup)
+        self.folder = Path(temp.name) / "my images"
+
     def test_form_reuse_and_mask(self):
         writer = PdfWriter()
         page = writer.add_blank_page(200, 200)
         fields = dict(Subtype=Name("/Image"), Width=NumberObject(1), Height=NumberObject(1),
                       BitsPerComponent=NumberObject(8), ColorSpace=Name("/DeviceGray"))
-        mask = stream(writer, b"\xff", **fields)
+        mask = stream(writer, b"\x78", **fields)
         image = stream(writer, b"\x80", SMask=mask, ImageMask=BooleanObject(False), **fields)
         resources = DictionaryObject({Name("/XObject"): DictionaryObject({Name("/I"): image})})
         form = stream(writer, b"/I Do", Subtype=Name("/Form"), Resources=resources,
@@ -38,8 +47,12 @@ class AnalysisTests(unittest.TestCase):
         page[Name("/Resources")] = DictionaryObject({
             Name("/XObject"): DictionaryObject({Name("/Figure"): form})})
         page[Name("/Contents")] = stream(writer, b"q 0 2 -4 0 10 5 cm /Figure Do Q /Figure Do")
-        code, report = analyze(writer)
+        code, report = analyze(writer, self.folder)
         self.assertEqual(code, 0, report)
+        self.assertEqual(len(list(self.folder.iterdir())), 2)
+        with Image.open(self.folder / f"image-{image.idnum}-0.png") as im:
+            self.assertEqual(im.convert("RGBA").getpixel((0, 0)), (128, 128, 128, 120))
+        self.assertIn("Extracted 2 raster files", report)
         self.assertIn("2 raster placements | 1 format groups", report)
         self.assertIn("2 image objects", report)
         self.assertIn("box=[6.00, 5.00, 10.00, 7.00]", report)
@@ -53,12 +66,30 @@ class AnalysisTests(unittest.TestCase):
         page[Name("/Contents")] = stream(writer, b"0 0 10 20 re f\n"
             b"BI /W 1 /H 1 /BPC 8 /CS /RGB /F /AHx ID ff0000> EI\n")
         writer.add_blank_page(90, 90)
-        code, report = analyze(writer)
+        code, report = analyze(writer, self.folder)
         self.assertEqual(code, 0, report)
+        with Image.open(self.folder / "inline-00001.png") as im:
+            self.assertEqual(im.getpixel((0, 0)), (255, 0, 0))
         self.assertIn("PAGE 2", report)
         self.assertIn("inline BI/ID/EI | /ASCIIHexDecode", report)
         self.assertIn("1 raster placements | 1 format groups | 1 vector paints", report)
         self.assertIn("0 image objects", report)
+
+    def test_inventory_jpeg_and_existing_files(self):
+        writer = PdfWriter()
+        writer.add_blank_page(10, 10)
+        buf = io.BytesIO()
+        Image.new("RGB", (4, 4), "blue").save(buf, "JPEG")
+        stream(writer, buf.getvalue(), Subtype=Name("/Image"), Filter=Name("/DCTDecode"),
+               Width=NumberObject(4), Height=NumberObject(4), BitsPerComponent=NumberObject(8),
+               ColorSpace=Name("/DeviceRGB"))
+        for _ in range(2):
+            code, report = analyze(writer, self.folder)
+            self.assertEqual(code, 0, report)
+        files = list(self.folder.glob("*.jpg"))
+        self.assertEqual(len(files), 2)
+        for path in files:
+            self.assertEqual(path.read_bytes(), buf.getvalue())
 
 
 if __name__ == "__main__":

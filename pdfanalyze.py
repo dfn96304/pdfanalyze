@@ -7,8 +7,9 @@ import sys
 from collections import Counter, defaultdict
 from pathlib import Path
 
-from pypdf import PdfReader
-from pypdf.generic import ContentStream, IndirectObject, StreamObject
+from pypdf import PageObject, PdfReader
+from pypdf.generic import (ArrayObject, ContentStream, DictionaryObject, IndirectObject,
+                           NameObject, StreamObject)
 
 IDENTITY = (1, 0, 0, 1, 0, 0)
 
@@ -144,9 +145,49 @@ def fonts(resources, emit):
 COLORS = {'g': '/DeviceGray', 'rg': '/DeviceRGB', 'k': '/DeviceCMYK'}
 
 
+def image_file(obj, resources, inline):
+    """Normalize inline abbreviations and decode a single image in its resource scope."""
+    data = dict(obj)
+    if inline is not None:
+        keys = {"/W": "/Width", "/H": "/Height", "/BPC": "/BitsPerComponent",
+                "/CS": "/ColorSpace", "/F": "/Filter", "/D": "/Decode",
+                "/DP": "/DecodeParms", "/IM": "/ImageMask", "/I": "/Interpolate"}
+        data = {NameObject(keys.get(k, k)): v for k, v in data.items()}
+        if "/Filter" in data:
+            def expand(name):
+                return NameObject("/" + ALIASES.get(name[1:], name[1:]))
+            names = data["/Filter"]
+            data["/Filter"] = (ArrayObject(map(expand, names)) if isinstance(names, list)
+                               else expand(names))
+    data["__streamdata__"] = obj._data if inline is None else inline
+    image = StreamObject.initialize_from_dictionary(data)
+    image.indirect_reference = getattr(obj, "indirect_reference", None)
+    image[NameObject("/Subtype")] = NameObject("/Image")
+    cs = resolved(image, "/ColorSpace")
+    if isinstance(cs, str):
+        names = {"/G": "/DeviceGray", "/RGB": "/DeviceRGB", "/CMYK": "/DeviceCMYK"}
+        spaces = resolved(resources, "/ColorSpace", {})
+        image[NameObject("/ColorSpace")] = resolved(spaces, cs, NameObject(names.get(cs, cs)))
+
+    # Keep ordinary JPEG bytes intact instead of re-encoding a lossy image.
+    chain = resolved(image, "/Filter")
+    last = chain[-1] if isinstance(chain, list) and chain else chain
+    if last == "/DCTDecode" and not image.keys() & {"/SMask", "/Mask", "/Decode"}:
+        return ".jpg", image.get_data()
+
+    # Use the same public decoder for page, nested Form and inventory-only images.
+    page = PageObject.create_blank_page(width=1, height=1)
+    page["/Resources"][NameObject("/XObject")] = DictionaryObject({NameObject("/I"): image})
+    result = page.images["/I"]
+    return Path(result.name).suffix, result.data
+
+
 class Report:
-    def __init__(self, reader, emit, graphics=False):
+    def __init__(self, reader, emit, graphics=False, extract=None):
         self.reader, self.emit, self.graphics = reader, emit, graphics
+        self.extract = extract
+        self.saved = {}
+        self.inline_count = 0
         self.groups = defaultdict(list)
         self.paths = Counter()
         self.warnings = 0
@@ -154,6 +195,35 @@ class Report:
     def warn(self, message):
         self.warnings += 1
         self.emit(f"  WARNING {message}")
+
+    def export(self, obj, resources, tag, inline=None):
+        if self.extract is None:
+            return
+        if inline is not None:
+            self.inline_count += 1
+            stem = f"inline-{self.inline_count:05d}"
+        else:
+            stem = "image-" + ref(obj).removesuffix(" R").replace(" ", "-")
+        if stem not in self.saved:
+            try:
+                suffix, payload = image_file(obj, resources, inline)
+                if not suffix or not payload:
+                    raise ValueError("no image data returned")
+            except Exception as exc:
+                self.warn(f"{tag} could not decode image ({exc}), saving encoded stream")
+                suffix, payload = ".bin", obj._data if inline is None else inline
+            path = self.extract / (stem + suffix)
+            version = 1
+            while True:
+                try:
+                    with path.open("xb") as file:
+                        file.write(payload)
+                    break
+                except FileExistsError:
+                    version += 1
+                    path = self.extract / f"{stem}-{version}{suffix}"
+            self.saved[stem] = path
+        self.emit(f"      Extracted: {self.saved[stem]}")
 
     def walk(self, stream, resources, location, state, ancestors=()):
         emit = self.emit
@@ -224,6 +294,7 @@ class Report:
                         emit(f"  {tag} IMAGE {signature}")
                         for line in details:
                             emit("      " + line)
+                        self.export(obj, resources, tag, args["data"] if inline else None)
                     else:
                         self.warn(f"{tag} unsupported XObject")
             except Exception as exc:
@@ -260,12 +331,15 @@ class Report:
                 if isinstance(obj, StreamObject) and obj.get("/Subtype") == "/Image":
                     total += 1
                     self.emit(f"  {ref(obj)} {filters(obj)} {describe(dict(obj))}")
+                    self.export(obj, {}, ref(obj))
             except Exception as exc:
                 self.warn(f"object {n} {g}: {exc}")
         self.emit(f"{total} image objects (inline data excluded)")
 
     def run(self):
         r, emit = self.reader, self.emit
+        if self.extract is not None:
+            self.extract.mkdir(parents=True, exist_ok=True)
         emit(f"{r.pdf_header} | {len(r.pages)} pages | encrypted={r.is_encrypted}")
         emit("Graphic boxes: unrotated points [left, bottom, right, top], before clipping.")
         emit("Annotation graphics use local appearance coordinates. Text uses PDF user units.")
@@ -305,6 +379,8 @@ class Report:
             emit("  " + ", ".join(tags))
         for (page, kind, op), count in self.paths.items():
             emit(f"  {page} {kind} paint={op} x {count}")
+        if self.extract is not None:
+            emit(f"Extracted {len(self.saved)} raster files to {self.extract}")
         emit(f"Warnings: {self.warnings}")
         return int(bool(self.warnings))
 
@@ -318,6 +394,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("pdf", type=Path)
     parser.add_argument("--graphics-only", action="store_true", help="omit text, fonts and metadata")
+    parser.add_argument("-x", "--extract-images", type=Path, metavar="FOLDER",
+                        help="save embedded raster images and masks to FOLDER")
     parser.add_argument("-o", "--output", type=Path, help="write a new UTF-8 report")
     args = parser.parse_args()
     try:
@@ -328,10 +406,11 @@ def main():
                     parser.error("incorrect password")
             if args.output:
                 with args.output.open("x", encoding="utf-8") as file:
-                    return Report(reader, lambda line: print(line, file=file), args.graphics_only).run()
+                    return Report(reader, lambda line: print(line, file=file), args.graphics_only,
+                                  args.extract_images).run()
             if hasattr(sys.stdout, "reconfigure"):
                 sys.stdout.reconfigure(errors="backslashreplace")
-            return Report(reader, print, args.graphics_only).run()
+            return Report(reader, print, args.graphics_only, args.extract_images).run()
     except Exception as exc:
         parser.error(str(exc))
 
